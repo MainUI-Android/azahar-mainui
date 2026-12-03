@@ -187,7 +187,7 @@ void RasterizerOpenGL::LoadDefaultDiskResources(
 
     shader_managers.clear();
     curr_shader_manager = shader_managers.emplace_back(std::make_shared<ShaderProgramManager>(
-        render_window, driver, program_id, !driver.IsOpenGLES()));
+        render_window, driver, program_id, !driver.IsOpenGLES(), accurate_color_truncation));
 
     curr_shader_manager->LoadDiskCache(stop_loading, callback, accurate_mul);
 }
@@ -212,7 +212,7 @@ void RasterizerOpenGL::SwitchDiskResources(u64 title_id) {
     if (new_pos >= shader_managers.size()) {
         new_pos = shader_managers.size();
         auto& new_manager = shader_managers.emplace_back(std::make_shared<ShaderProgramManager>(
-            render_window, driver, title_id, !driver.IsOpenGLES()));
+            render_window, driver, title_id, !driver.IsOpenGLES(), accurate_color_truncation));
 
         if (switch_disk_resources_callback) {
             switch_disk_resources_callback(VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
@@ -598,21 +598,6 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     }
     state.draw.draw_framebuffer = framebuffer->Handle();
 
-    // Sync the viewport
-    const auto viewport = fb_helper.Viewport();
-    state.viewport.x = static_cast<GLint>(viewport.x);
-    state.viewport.y = static_cast<GLint>(viewport.y);
-    state.viewport.width = static_cast<GLsizei>(viewport.width);
-    state.viewport.height = static_cast<GLsizei>(viewport.height);
-
-    // Viewport can have negative offsets or larger dimensions than our framebuffer sub-rect.
-    // Enable scissor test to prevent drawing outside of the framebuffer region
-    state.scissor.enabled = true;
-    state.scissor.x = draw_rect.left;
-    state.scissor.y = draw_rect.bottom;
-    state.scissor.width = draw_rect.GetWidth();
-    state.scissor.height = draw_rect.GetHeight();
-
     // Update scissor uniforms
     const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = fb_helper.Scissor();
     if (fs_data.scissor_x1 != scissor_x1 || fs_data.scissor_x2 != scissor_x2 ||
@@ -639,11 +624,30 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     // Sync the uniform data
     UploadUniforms(accelerate);
 
-    // Draw the vertex batch
+    // Draw the vertex batch once for every wrap of the viewport
     bool succeeded = true;
-    if (accelerate) {
-        succeeded = AccelerateDrawBatchInternal(is_indexed);
-    } else {
+    for (const auto& [viewport, rect] : fb_helper.Placements()) {
+        state.viewport.x = static_cast<GLint>(viewport.x);
+        state.viewport.y = static_cast<GLint>(viewport.y);
+        state.viewport.width = static_cast<GLsizei>(viewport.width);
+        state.viewport.height = static_cast<GLsizei>(viewport.height);
+
+        // Viewport can have negative offsets or larger dimensions than our framebuffer sub-rect.
+        // Enable scissor test to prevent drawing outside of the framebuffer region
+        state.scissor.enabled = true;
+        state.scissor.x = rect.left;
+        state.scissor.y = rect.bottom;
+        state.scissor.width = rect.GetWidth();
+        state.scissor.height = rect.GetHeight();
+
+        if (accelerate) {
+            succeeded = AccelerateDrawBatchInternal(is_indexed);
+            if (!succeeded) {
+                break;
+            }
+            continue;
+        }
+
         state.draw.vertex_array = sw_vao.handle;
         state.draw.vertex_buffer = vertex_buffer.GetHandle();
         curr_shader_manager->UseTrivialVertexShader();
