@@ -46,22 +46,18 @@ public:
 
     /**
      * This is called once every audio frame. This performs per-source processing every frame.
+     * As the DSP firmware does, the frame is generated and mixed with the current state before
+     * the new configuration is applied.
      * @param config The new configuration we've got for this Source from the application.
      * @param adpcm_coeffs ADPCM coefficients to use if config tells us to use them (may contain
      * invalid values otherwise).
+     * @param intermediate_mixes The intermediate mixes to mix this source's output into.
      * @return The current status of this Source. This is given back to the emulated application via
      * SharedMemory.
      */
     SourceStatus::Status Tick(SourceConfiguration::Configuration& config,
-                              const s16_le (&adpcm_coeffs)[16]);
-
-    /**
-     * Mix this source's output into dest, using the gains for the `intermediate_mix_id`-th
-     * intermediate mixer.
-     * @param dest The QuadFrame32 to mix into.
-     * @param intermediate_mix_id The id of the intermediate mix whose gains we are using.
-     */
-    void MixInto(QuadFrame32& dest, std::size_t intermediate_mix_id);
+                              const s16_le (&adpcm_coeffs)[16],
+                              IntermediateMixes& intermediate_mixes);
 
 private:
     const std::size_t source_id;
@@ -108,9 +104,15 @@ private:
 
         // Mixing
 
-        std::array<std::array<float, 4>, 3> gain = {};
-        std::array<std::array<float, 4>, 3> gain_ramp_start = {};
-        std::array<bool, 3> gain_ramp_active = {};
+        /// Gains in unsigned Q15, as configured and as last played.
+        std::array<std::array<u16, 4>, 3> gain = {};
+        std::array<std::array<u16, 4>, 3> played_gain = {};
+        bool fade_in = false;
+        /// The front channels of mix 0 skip the surround processing.
+        bool front_bypass = false;
+        /// Only the front channels of mix 0 play, running the surround processing after the
+        /// panning filters.
+        bool surround_front = false;
 
         // Buffer queue
 
@@ -132,6 +134,10 @@ private:
         bool current_buffer_adpcm_dirty = false;
         std::array<u16, 2> current_buffer_adpcm_yn = {};
         AudioInterp::StereoBuffer16 current_buffer = {};
+        /// Samples at the front of current_buffer that belong to the previous buffer.
+        u32 carried_samples = 0;
+        /// Whether a frame has been generated since the current buffer started.
+        bool current_buffer_played = false;
 
         // buffer_id state
 
@@ -146,7 +152,7 @@ private:
 
         // Resampling state
 
-        float rate_multiplier = 1.0;
+        u32 rate_step = 1 << 24;
         InterpolationMode interpolation_mode = InterpolationMode::Polyphase;
         AudioInterp::State interp_state = {};
 
@@ -160,8 +166,10 @@ private:
             ar & enabled;
             ar & sync_count;
             ar & gain;
-            ar & gain_ramp_start;
-            ar & gain_ramp_active;
+            ar & played_gain;
+            ar & fade_in;
+            ar & front_bypass;
+            ar & surround_front;
             ar & embedded_buffer;
             ar & embedded_buffer_pending;
             ar & queue;
@@ -176,13 +184,15 @@ private:
             ar & current_buffer_adpcm_dirty;
             ar & current_buffer_adpcm_yn;
             ar & current_buffer;
+            ar & carried_samples;
+            ar & current_buffer_played;
             ar & buffer_update;
             ar & last_buffer_id;
             ar & current_buffer_id;
             ar & adpcm_coeffs;
             ar & adpcm_state.yn1;
             ar & adpcm_state.yn2;
-            ar & rate_multiplier;
+            ar & rate_step;
             ar & interpolation_mode;
             ar & interp_state.xn1;
             ar & interp_state.xn2;
@@ -200,11 +210,23 @@ private:
     void ParseConfig(SourceConfiguration::Configuration& config, const s16_le (&adpcm_coeffs)[16]);
     /// INTERNAL: Generate the current audio output for this frame based on our internal state.
     void GenerateFrame();
+    /// INTERNAL: Mix this source's output into the intermediate mixes, using the gains for the
+    /// `intermediate_mix_id` intermediate mixer.
+    void MixInto(IntermediateMixes& mixes, std::size_t intermediate_mix_id);
+    /// INTERNAL: Add this source's output to dest, ramping from played_gains to gains when they
+    /// differ.
+    void MixGains(QuadFrame32& dest, const std::array<u16, 4>& gains,
+                  const std::array<u16, 4>& played_gains) const;
+    /// INTERNAL: Starts a new embedded buffer, or the next queued buffer when the current one has
+    /// ended, or ends the source.
+    void AdvanceBuffers();
     /// INTERNAL: Makes the pending embedded buffer, or else the next queued buffer, the current
     /// buffer. Returns false when there is none.
     bool DequeueBuffer();
     /// INTERNAL: Whether every sample of the current buffer has been consumed.
     bool CurrentBufferFinished() const;
+    /// INTERNAL: Number of samples of the current buffer not consumed yet.
+    u32 RemainingSamples() const;
     /// INTERNAL: Starts the next pass of a looping current buffer.
     void RestartLoop();
     /// INTERNAL: Copies the ADPCM decoder history into the interpolator history.
